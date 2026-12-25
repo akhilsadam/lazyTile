@@ -14,6 +14,7 @@ than once per tile.
 `halo=` sweeps the interior and crops each tile wide, for a body that reads neighbours.
 `out=` writes into buffers the caller owns, which a time loop ping-pongs between.
 `region=` runs one tile and returns it, for a caller that works a patch at a time.
+`graph=` captures the sweep as a CUDA graph, which pays once the tiles are many.
 `grad=` forces autograd on or off; left alone, the body follows the ambient mode.
 `contract=` picks how a matmul or convolution in the body lowers; see `backend.CONTRACT`.
 A backend that raises falls back to plain torch and logs once.
@@ -29,6 +30,7 @@ import torch
 
 from lazytile.backend import build, default
 from lazytile.bind import crop, grid, take
+from lazytile.replay import Replay, addrs
 
 log = logging.getLogger(__name__)
 
@@ -182,13 +184,24 @@ def tiled(obj, tile: Tile = TILE):
 
 
 def tile_kernel(
-    fn=None, *, backend: str | None = None, tile: Tile = TILE, halo=0, grad=None, **opts
+    fn=None,
+    *,
+    backend: str | None = None,
+    tile: Tile = TILE,
+    halo=0,
+    grad=None,
+    graph: bool = False,
+    **opts,
 ):
     """Decorate a body `fn(obj, *args)` returning a tensor over the grid, or a tuple of
     them; the call hands back whichever shape the body returned.
 
     A call takes `out=` to write into buffers it already holds, which skips both the
     probe and the allocation -- what a time loop wants, stepping between two fields.
+
+    `graph=True` captures the sweep and replays it, which pays where the tile count is
+    high enough for the per-tile CPU to show; it needs `out=`, because a capture fixes
+    the addresses it writes. See `replay.Replay`.
     """
 
     def deco(body):
@@ -197,12 +210,20 @@ def tile_kernel(
         @wraps(body)
         def run(obj, *args, region=None, out=None, **kw):
             fn_ = run.compiled
+            # A region indexes the grid, so it crops like a tile: a field stored at
+            # another resolution follows it, and the crop reports the extent as its own
+            # grid rather than letting the sweep run off the end of it.
+            target = crop(obj, region, grid(obj)) if region is not None else obj
+            if run.replay is not None and out is None:
+                raise ValueError(f"{body.__name__}: graph=True needs out=, to capture against")
             try:
-                # A region indexes the grid, so it crops like a tile: a field stored at
-                # another resolution follows it, and the crop reports the extent as its
-                # own grid rather than letting the sweep run off the end of it.
-                target = crop(obj, region, grid(obj)) if region is not None else obj
-                return sweep(fn_, body, target, args, kw, grad, tile, halo, out)
+                if run.replay is None:
+                    return sweep(fn_, body, target, args, kw, grad, tile, halo, out)
+                run.replay(
+                    lambda: sweep(fn_, body, target, args, kw, grad, tile, halo, out),
+                    addrs(target, many(out)),
+                )
+                return out
             except Exception:
                 if fn_ is run.plain:
                     raise
@@ -214,6 +235,7 @@ def tile_kernel(
 
         run.plain = into(body)
         run.compiled = build(run.plain, name, opts)
+        run.replay = Replay() if graph else None
         run.backend = name
         run.body = body
         return run

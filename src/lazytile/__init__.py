@@ -26,6 +26,7 @@ from lazytile.backend import COMPILERS, compiler, default
 from lazytile.bind import Bound, crop, grid, tensors
 from lazytile.field import LazyField, field
 from lazytile.kernel import TILE, Tile, device_fn, steps, sweep, tile_kernel, tiled
+from lazytile.looped import tile_looped
 
 __all__ = [
     "COMPILERS",
@@ -43,5 +44,6 @@ __all__ = [
     "sweep",
     "tensors",
     "tile_kernel",
+    "tile_looped",
     "tiled",
 ]

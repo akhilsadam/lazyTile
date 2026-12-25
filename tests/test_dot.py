@@ -8,9 +8,8 @@ activation baked into it.
 
 import pytest
 import torch
-from torch import nn
-
 from bench import DEV
+from torch import nn
 
 from lazytile import dot, tile_kernel
 from lazytile.fusion import traffic
@@ -31,9 +30,7 @@ class Stack(nn.Module):
         super().__init__()
         self.grid = (n, n)
         c_in = c if wide else 2
-        self.convs = nn.ModuleList(
-            [nn.Conv2d(c_in if i == 0 else c, c, 1) for i in range(depth)]
-        )
+        self.convs = nn.ModuleList([nn.Conv2d(c_in if i == 0 else c, c, 1) for i in range(depth)])
         self.to(dev)
         self.x = torch.randn(1, c_in, n, n, device=dev)
 

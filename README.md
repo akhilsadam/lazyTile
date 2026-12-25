@@ -176,6 +176,98 @@ is compiled in as well — on a single pointwise stencil there is nothing left f
 to save, and what `tile=` buys is the working set. Square tiles under about 1024 collapse
 on this card: the store turns strided and the launch count takes over.
 
+Copy speed is the ceiling for any scheme that crosses HBM once a step. `@tile_looped`
+below crosses it once per several steps instead, and `graph=True` removes the launch
+cost that sinks the small tiles here.
+
+## Fusing steps into one pass: `@tile_looped`
+
+A single-step sweep moves the whole field per step whatever the tile size, so on a
+bandwidth-bound stencil it can only reach copy speed and stop. `@tile_looped` runs
+`loops` steps inside the tile, so the field crosses HBM once a pass rather than once a
+step:
+
+```python
+class Wave:
+    def __init__(self, n, pad):                      # pad = loops * halo
+        m = n + 2 * pad
+        self.u, self.p = torch.zeros(m, m), torch.zeros(m, m)
+        self.ub, self.pb = torch.zeros(m, m), torch.zeros(m, m)
+
+@tile_looped(buf={"u": "ub", "p": "pb"}, loops=16, halo=1, tile=(256, 256))
+def step(w):
+    u, p = w.u, w.p
+    lap = u[:-2, 1:-1] + u[2:, 1:-1] + u[1:-1, :-2] + u[1:-1, 2:] - 4 * u[1:-1, 1:-1]
+    return 2 * u[1:-1, 1:-1] - p[1:-1, 1:-1] + C2 * lap, u[1:-1, 1:-1]
+
+for _ in range(steps // 16):
+    step(w)                                          # 16 steps, one pass over the field
+```
+
+The body is the same arithmetic a `@tile_kernel` stencil writes, with one change: it
+returns a tensor per `buf` key — the whole state the next step reads — instead of one
+field. Each returned tile is `halo` smaller per side than what the body read, and the
+other fields the body touches shrink alongside it, so the cone narrows by `halo` a step
+and the tile needs `loops * halo` cells of context to start.
+
+`buf` names the HBM arrays the pass ping-pongs: `{"u": "ub"}` writes the new `u` into
+`ub` and swaps the two attributes afterwards. `{"u": "u"}` computes in place, which is
+safe where every tile reads only cells it also writes. The temporaries between steps
+never reach HBM; they live where inductor puts them.
+
+The ghost frame has to be `loops * halo` wide, not one cell. A pass reads that far past
+what it writes, so a one-cell frame leaves the next `loops - 1` rings unwritten and the
+boundary freezes. At the full width, a fused pass is bit-identical to the single-step
+sweep against the same frame — `tests/test_wave_fused.py` checks exactly that.
+
+`graph=True` is the default here, and it is not optional in practice: a pass is
+`tiles * loops` dispatches, each costing about 0.15 ms of CPU, so the sweep becomes
+CPU-bound long before it becomes bandwidth-bound. The capture replays all of them from
+one launch. A capture fixes the addresses it writes, so it needs the `out=` buffers
+`tile_looped` already passes; see `replay.Replay`.
+
+`looped.traffic(tile, loops, halo, rank)` is the bytes a step costs, in whole-field
+passes, and `looped.best` minimizes it. The ratio falls as `1/loops` until the halo
+catches up at `loops = tile / sqrt(2)` — far past what cache holds, so cache capacity
+picks `loops`, never the halo.
+
+### What fusing is worth
+
+3072x3072 fp32, 1280 leapfrog steps, one Quadro T2000: 1.0 MB L2, 16 SMs, 128 GB/s on
+the spec sheet and 96 GB/s measured. `MB/step` is the model's HBM traffic, `GB/s` that
+traffic over the measured time.
+
+| | ms/step | MB/step | GB/s | of peak | peak MB |
+|---|---|---|---|---|---|
+| eager | 9.813 | 113.2 | 12 | 9% | 302 |
+| `torch.compile`, writing into the buffer | 1.177 | 113.2 | 96 | 75% | 151 |
+| `tile_kernel`, `tile=(1024, 1024)` | 2.316 | 113.2 | 49 | 38% | 151 |
+| `tile_kernel`, `tile=(256, 256)` | 37.391 | 113.2 | 3 | 2% | 151 |
+| `tile_kernel`, `tile=(256, 256)`, `graph=True` | 2.972 | 113.2 | 38 | 30% | 151 |
+| `tile_looped`, 256, 4 loops | 1.168 | 38.9 | 33 | 26% | 152 |
+| **`tile_looped`, 256, 8 loops** | **0.844** | **20.1** | 24 | 19% | 153 |
+| `tile_looped`, 256, 16 loops | 0.898 | 10.7 | 12 | 9% | 154 |
+| `tile_looped`, 256, 32 loops | 0.952 | 6.0 | 6 | 5% | 159 |
+| `tile_looped`, 192, 16 loops | 1.069 | 11.1 | 10 | 8% | 314 |
+| `tile_looped`, 512, 16 loops | 1.335 | 10.0 | 8 | 6% | 314 |
+
+Rows three and four are the thing `graph=` and `loops` each fix. A 256-cell tile over a
+3072 grid is 144 tiles, and at 0.15 ms of CPU apiece the sweep spends 22 ms a step
+dispatching; the capture takes that to 2.97 ms, and the loop then buys the rest.
+
+`tile_looped` beats the best plain-PyTorch spelling by **1.4x** while moving 5.6x fewer
+bytes. The two numbers disagree because the pass stops being bandwidth-bound: at 8 loops
+it runs at 24 GB/s of a 128 GB/s card, so what is left is launch cost. Inductor emits one
+kernel per step inside the tile, which puts `tiles * loops` kernels in the graph at about
+3 us of fixed cost each (measured under WSL2) — a floor near 0.4 ms a step that more
+loops cannot move. Past 8 loops the halo and that floor cancel the traffic the loop
+saves.
+
+Getting the rest means one kernel per pass, holding the tile in SMEM across every step,
+which inductor will not generate: it fuses a pointwise chain by recomputation, and a
+stencil chain realizes its intermediate. That is a Triton or Gluon body behind the same
+decorator, not a change to this path.
+
 ## Networks: shuffles, convolutions and GEMM size
 
 A network carries no physical grid, but a receptive field gives you one. Declare the
@@ -203,26 +295,69 @@ def stack(net):
 Parameters live in `_parameters` rather than in the instance dict, so the crop never
 sees them: every weight and bias stays whole while `net.x` crops to the tile.
 
-### cuDNN or Triton
+### How a contraction lowers: `contract=`
 
-`nn.Conv2d` lowers to an extern cuDNN call. An extern kernel takes whole tensors and so
-ends a fusion: the shuffles and the relus around it fuse, the convolution does not, and
-each intermediate lands in HBM. A tile's receptive field is small, so lazyTile rewrites
-a convolution contracting fewer than `conv.TAPS` multiply-adds per output cell into a
-sum over that field, which inductor codegens into the surrounding ops. `fuse_conv=False`
-leaves every convolution to cuDNN and `fuse_conv=<taps>` moves the gate.
+A contraction is the one op a tile body cannot hold by default, and `contract=` picks
+which of three lowerings it takes.
 
-Unrolled and bias-free, the whole stack is one Triton kernel with one store and no
-buffers. A bias costs one more kernel and one buffer: the second layer re-reads the
-first layer's output cell by cell, and the extra add pushes recomputing it past
-inductor's threshold, so inductor realizes it.
+`extern` is stock `torch.compile`: `nn.Conv2d` and `nn.Linear` go to cuDNN or cuBLAS.
+An extern kernel takes whole tensors, so it ends the fusion — the operand must already
+have an address and the result gets one. L1 and shared memory are per-SM scratch that
+the kernel boundary invalidates, so an extern call means the tile left L1 by
+definition, whatever the tile size.
 
-The gate sits at 32 taps because a wide contraction is a real GEMM and cuDNN schedules
-it better than an unrolled sum can. Measured at batch 512 on the stack above, one
-forward pass: 32 taps unroll to 0.59 ms against cuDNN's 0.76, 256 taps to 7.50 against
-2.83. 64 taps go either way — 2.18 against 2.92 on a 7-cell tile, 2.26 against 0.78 on
-the whole 49-cell grid — because a tile too small to fill the GEMM shifts the crossover
-up.
+`unroll` rewrites the convolution as a sum over its receptive field, which inductor
+codegens into the surrounding ops. The fusion then completes — bias-free, the whole
+stack above is one Triton kernel with one store and no buffers — but the rewrite throws
+the contraction's data reuse away. A GEMM reads each input once per block of output
+channels; the unrolled form gives every output channel its own reduction, so the input
+is re-read `Cout*kh*kw` times. `conv.TAPS` gates it on `Cin*Cout*kh*kw`, counting the
+weights because the amplification follows `Cout`, not the per-cell work.
+
+`dot` sends the contraction to inductor's `tl.dot` template, which keeps both: the
+accumulator stays in registers, both operands stage through shared memory, and whatever
+pointwise op the body wrote fuses into the epilogue. Nothing in lazyTile names that op —
+inductor traces it and AOTAutograd derives the backward, so `grad=True` works through
+it unchanged.
+
+`auto`, the default, unrolls below `conv.TAPS` and templates the rest.
+
+Two inductor settings keep the template off a small card, and `dot.settings` undoes
+both: `max_autotune_gemm_min_sms` floors it at 68 SMs, and the autotuner then benchmarks
+each contraction in isolation, where cuDNN wins by ~13% on sm75 and the epilogue fusion
+that choice forfeits never enters the comparison.
+
+`dot.path` reports the instruction family the card has. Below sm75 there is no `mma` for
+`tl.dot` to lower to; sm75 through sm89 take the template; sm90 and up should load
+through TMA descriptors and contract with `wgmma`, which lazyTile does not drive yet and
+`path` raises on rather than running the Turing kernel and leaving most of the card idle.
+`@tile_kernel(contract="dot", arch="mma")` forces it.
+
+### What the lowering is worth
+
+Three 1x1 convolutions, 64 channels, 512x512 field, mish epilogue — 67 MB per
+activation, so nothing fits in the 1 MB L2 and the fusion has to pay for itself.
+Quadro T2000.
+
+```
+                        fp32 ms   fp16 ms   extern
+compile (cudnn)          10.653    20.242
+lazytile cudnn (512)     12.083    20.879        3
+compile (triton)         10.796    12.478
+lazytile triton (512)    12.240    13.529        0
+lazytile unroll (512)   126.849                  0
+```
+
+`unroll` fuses completely and runs 13x slower: 3 layers x 64 re-reads x 67 MB is 12.9 GB
+at the card's 95 GB/s, which predicts 136 ms against the 131 measured. That is the
+failure the template exists to avoid. In fp16 the template beats cuDNN 1.6x, since
+`tl.dot` reaches Turing's `mma.sync` while cuDNN's fp16 NCHW 1x1 path is slower than its
+own fp32. In fp32 it is a wash: Turing has no TF32, so the template runs plain FMA at
+~1.4 of ~3.7 TFLOP/s and removing an HBM round trip from a compute-bound kernel is free
+in both directions.
+
+The sweep itself costs ~0.15 ms of CPU per tile — bind, crop, slice, dispatch — constant,
+and hidden once a tile's GPU work exceeds it. On a conv stack that means a large tile.
 
 ### Sizing the GEMM for the card
 
@@ -240,55 +375,44 @@ gemm.tile(512)                               # 4 cells, the floor at batch 512
 @tile_kernel(tile=max(gemm.tile(512), 1 << 22))
 ```
 
-`tests/test_mnist.py`, batch 512, one forward pass, Quadro T2000. `cudnn` is
-`fuse_conv=False`, `fused` is the gate at 32 taps, `unrolled` takes every convolution.
-`rows` is the implicit GEMM the tile presents, `extern` counts the cuDNN and cuBLAS
-calls left in the kernel, and `*` marks the tile `gemm.tile(512)` picks.
+`tests/test_mnist.py`, batch 512, one forward pass, Quadro T2000. `rows` is the implicit
+GEMM the tile presents, `extern` counts the cuDNN and cuBLAS calls left in the kernel,
+and `*` marks the tile `gemm.tile(512)` picks.
 
 ```
 channels 4 -> 16, 64 -> 32
 run                       rows       ms   peak MB  kernels  extern   buf
-eager                    25088    0.842      14.5
-compile                  25088    0.605      14.5
-cudnn (1, 1)               512   17.523       8.4        3       2     2
-cudnn (1, 7) *            3584    3.036       9.9        4       2     2
-cudnn (7, 7)             25088    0.743      17.7        4       2     2
-fused (1, 1)               512   17.105       8.3        2       1     1
-fused (1, 7) *            3584    2.662       9.9        3       1     2
-fused (7, 7)             25088    0.722      17.7        3       1     2
-unrolled (1, 1)            512   12.499       8.2        2       0     1
-unrolled (1, 7) *         3584    2.172       9.0        2       0     1
-unrolled (7, 7)          25088    1.478      11.3        2       0     1
+eager                    25088    0.898      14.5
+compile                  25088    0.600      14.5
+extern (1, 7) *           3584    3.250       9.9        4       2     2
+extern (7, 7)            25088    0.763      17.7        4       2     2
+auto (1, 7) *             3584    3.039       9.5        3       0     2
+auto (7, 7)              25088    0.715      14.5        3       0     2
+dot (7, 7)               25088    0.833      17.7        5       0     4
+unroll (7, 7)            25088    1.572      11.3        2       0     1
 
 channels 4 -> 64, 256 -> 128
-eager                    25088    3.229      55.0
-compile                  25088    2.699      55.0
-cudnn (1, 1)               512   19.651      30.4        3       2     2
-cudnn (1, 7) *            3584    5.545      36.7        4       2     2
-cudnn (7, 7)             25088    2.808      67.9        4       2     2
-fused (1, 1)               512   20.383      30.1        2       1     1
-fused (1, 7) *            3584    5.555      36.7        3       1     2
-fused (7, 7)             25088    3.140      67.9        3       1     2
-unrolled (1, 1)            512   21.857      29.9        2       0     1
-unrolled (1, 7) *         3584    8.540      33.0        2       0     1
-unrolled (7, 7)          25088    7.499      42.2        2       0     1
+eager                    25088    3.491      55.0
+compile                  25088    2.655      55.0
+extern (1, 1)              512   19.932      30.4        3       2     2
+extern (1, 7) *           3584    5.451      36.7        4       2     2
+extern (7, 7)            25088    2.752      67.9        4       2     2
+auto (1, 7) *             3584    4.716      33.2        3       0     2
+auto (7, 7)              25088    2.369      53.4        3       0     2
+dot (7, 7)               25088    2.713      66.2        5       0     4
+unroll (7, 7)            25088    7.292      40.5        2       0     1
 ```
 
-The gate takes the first layer (4 taps) and leaves the second (64 and 256 taps) to
-cuDNN in both stacks, which is why `fused` keeps one extern. At 16 channels that reads
-as a small win over `cudnn` at every tile; at 64 it costs nothing against `cudnn` and
-saves 2.4 ms against `unrolled` on the whole grid. Unrolling everything wins the narrow
-stack and loses the wide one by 2.7x, which is the crossover the gate is there to catch.
+`auto` unrolls the first layer (64 and 256 taps) and templates the second (2048 and
+32768), so no convolution leaves the tile at either width. On the wide stack that beats
+`torch.compile` — 2.369 against 2.655 — and holds peak memory to 53 MB against 68. On
+the narrow stack it loses by 0.12 ms, which is the sweep's per-tile CPU. Unrolling
+everything wins nothing here and loses the wide stack by 2.7x; templating everything
+pays for a contraction the first layer does not have.
 
 A 7x7 grid at batch 512 is launch-bound, not bandwidth-bound: `ms ~ 0.4 * tiles + 0.6`,
-so the whole-grid tile is fastest and lazyTile's win over `torch.compile` here is peak
-memory, 1.6-1.9x less. The `(1, 1)` row is the cliff `gemm.tile` names — 512 rows
-against a 2048-row card, and 6x the time of the 4-cell floor.
-
-On a card with enough SMs, `@tile_kernel(fuse_conv=False, mode="max-autotune")` is the
-third option: inductor then benchmarks a Triton convolution template against cuDNN and
-can fuse the epilogue into the winner. The T2000 reports "Not enough SMs to use
-max_autotune_gemm mode" and skips it, so the measurements here cover the other two.
+so the whole-grid tile is fastest. The `(1, 1)` row is the cliff `gemm.tile` names — 512
+rows against a 2048-row card, and 6x the time of the 4-cell floor.
 
 ## Checking that a field stayed in registers
 
@@ -388,10 +512,20 @@ through Helion when the hardware is there.
 - The convolution rewrite takes the stride-1, unpadded, undilated, ungrouped case only.
   Padding a tile pads the seam between tiles rather than the edge of the field, which is
   what `halo` is for; the rest is arithmetic `conv.unrolled` does not spell.
-- A contraction such as `a @ b` is not tiled by lazyTile. An elementwise body needs only
+- The sweep does not tile a contraction such as `a @ b`. An elementwise body needs only
   the expression and a tile size, because the sweep is a loop over the leading axis; a
-  contraction also needs the axis to reduce over, which `a @ b` does not say. `inductor`
-  routes it to cuBLAS, and a hand-tiled version belongs in a Helion body.
+  contraction also needs the axis to reduce over, which `a @ b` does not say. `contract=`
+  chooses how inductor blocks it inside the tile, and a hand-tiled version belongs in a
+  Helion body.
+- `@tile_looped` fuses steps by unrolling the body `loops` times, so inductor emits a
+  kernel per step and the tile reaches HBM between them -- L2 carries the reuse, not
+  SMEM. The win is real but capped; see the table above.
+- A CUDA graph records addresses, so `graph=True` needs `out=`, and a replay is only
+  valid while the buffers stay put. `Replay` keys on data pointers and captures a graph
+  per set it sees, which is what makes a two-buffer ping-pong work.
+- `contract="dot"` covers sm75 through sm89. Below that `tl.dot` has no `mma` to lower
+  to; sm90 and up want TMA descriptor loads and `wgmma`, which lazyTile does not drive,
+  so `dot.path` raises there unless you pass `arch="mma"`.
 
 ## Install
 

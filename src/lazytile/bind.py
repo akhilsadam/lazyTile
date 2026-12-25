@@ -59,6 +59,17 @@ class Bound:
         return v
 
 
+def rebind(obj: Bound, fields: dict[str, torch.Tensor], drop=()) -> Bound:
+    """`obj` with `fields` replacing the tensors of the same name and `drop` removed.
+
+    A time loop inside a tile rebinds the state each iteration: the body reads `g.u`
+    whichever step it is on, so one body serves every step without taking tensors as
+    arguments. The grid goes unset, so it follows the tensors as the cone shrinks.
+    """
+    held = {k: v for k, v in obj.__dict__.items() if k not in HELD and k not in drop}
+    return Bound(obj.__dict__[OWNER], held | fields, None)
+
+
 def grid(obj) -> tuple[int, ...]:
     """The field shape: what the owner declares as `grid` or `shape`, else the broadcast
     of the tensors it stores. A sweep needs it to know how far to go.

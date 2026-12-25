@@ -62,6 +62,15 @@ def _fused_conv(gm, inputs, limit: int):
 
 @compiler("inductor")
 def _inductor(fn, **opts):
+    # Every tile body compiles through the same `kernel.into` wrapper, so dynamo counts
+    # every kernel in the process against one code object. At the stock limit of 8 the
+    # ninth kernel drops to eager with a warning and no error, which reads as a 10x
+    # slowdown in a benchmark rather than as a failure.
+    from torch._dynamo import config as dc
+
+    dc.cache_size_limit = max(dc.cache_size_limit, 64)
+    dc.accumulated_cache_size_limit = max(dc.accumulated_cache_size_limit, 512)
+
     # dynamic=False: a field sweep runs one fixed tile shape many times, so specializing
     # beats recompiling on the ragged last tile.
     dynamic = opts.pop("dynamic", False)
