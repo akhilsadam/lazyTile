@@ -1,18 +1,21 @@
 """`@tile_kernel`: run a body over a field in tiles, on a chosen backend.
 
-The body takes the object holding the fields and returns one tensor. `tile_kernel`
-sweeps the grid and hands each tile's crop to the compiled body, which writes into that
-tile's slice of the output: peak memory holds the output alone rather than every
-intermediate field. A lazy field the body reads runs inline on the same crop and never
-reaches HBM.
+The body takes the object holding the fields and returns one tensor, or a tuple of them
+where one pass computes several. `tile_kernel` sweeps the grid and hands each tile's
+crop to the compiled body, which writes into that tile's slice of each output: peak
+memory holds the outputs alone rather than every intermediate field. A lazy field the
+body reads runs inline on the same crop and never reaches HBM.
 
 The crop happens outside the traced body, so the compiled graph sees plain tensors of
 one shape and compiles once for the sweep, plus once for a ragged last tile, rather
 than once per tile.
 
 `tile=` takes either a budget in elements or a side per axis; see `steps`.
+`halo=` sweeps the interior and crops each tile wide, for a body that reads neighbours.
+`out=` writes into buffers the caller owns, which a time loop ping-pongs between.
 `region=` runs one tile and returns it, for a caller that works a patch at a time.
 `grad=` forces autograd on or off; left alone, the body follows the ambient mode.
+`contract=` picks how a matmul or convolution in the body lowers; see `backend.CONTRACT`.
 A backend that raises falls back to plain torch and logs once.
 """
 
@@ -25,7 +28,7 @@ from itertools import product
 import torch
 
 from lazytile.backend import build, default
-from lazytile.bind import crop, grid
+from lazytile.bind import crop, grid, take
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +69,8 @@ def tiles(n: int, step: int):
 
 def blocks(shape: tuple[int, ...], side: tuple[int, ...]):
     """One index tuple per tile, covering the grid."""
-    return product(*(tiles(n, s) for n, s in zip(shape, side)))
+    # strict=False: `side` stops at the swept axes, and the trailing ones stay whole.
+    return product(*(tiles(n, s) for n, s in zip(shape, side, strict=False)))
 
 
 def _call(fn, obj, args, kw, grad):
@@ -76,8 +80,13 @@ def _call(fn, obj, args, kw, grad):
         return fn(obj, *args, **kw)
 
 
+def many(p) -> tuple[torch.Tensor, ...]:
+    """A body's return as a tuple, whether it returned one tensor or several."""
+    return p if isinstance(p, tuple) else (p,)
+
+
 def into(body):
-    """`body` writing into a destination rather than returning a fresh tensor.
+    """`body` writing into destinations rather than returning fresh tensors.
 
     Inductor fuses the `copy_` into the kernel's own store, so a tile allocates nothing:
     the sweep writes each tile once, where assembling returned tiles writes them twice.
@@ -85,35 +94,78 @@ def into(body):
 
     @wraps(body)
     def write(obj, dest, *args, **kw):
-        dest.copy_(body(obj, *args, **kw))
+        for d, v in zip(dest, many(body(obj, *args, **kw)), strict=True):
+            d.copy_(v)
         return dest
 
     return write
 
 
-def shell(body, obj, args, kw, shape: tuple[int, ...], rank: int) -> torch.Tensor:
-    """The output buffer, sized from a one-cell probe through the uncompiled body.
+def shift(idx, by: int):
+    """`idx` moved `by` cells along every axis."""
+    return tuple(slice(s.start + by, s.stop + by) for s in idx)
+
+
+def grown(idx, halo: int):
+    """`idx` widened by `halo` cells on both sides.
+
+    A tile reads a ring of `halo` cells around what it writes, so the crop the body sees
+    spans `2*halo` more cells per axis than the tile. The sweep covers the interior
+    alone, so a widened crop never runs off the field and no tile takes a boundary case.
+    """
+    return tuple(slice(s.start, s.stop + 2 * halo) for s in idx)
+
+
+def whole(t: torch.Tensor, shape: tuple[int, ...], rank: int) -> tuple[int, ...]:
+    """The whole-field shape behind a tile the body returned.
+
+    A tile aligns to the grid from the right, the way a stored field does, so the dims
+    the sweep scales start at `t.ndim - len(shape)`. The probe ran one grid cell per
+    swept axis, so each of those dims counts the output's cells per grid cell: a body
+    that holds the resolution returns 1 and the field is the grid. Batch and channel
+    axes lead the grid's and carry through.
+    """
+    off = t.ndim - len(shape)
+    out = list(t.shape)
+    for i in range(rank):
+        if 0 <= off + i < t.ndim:
+            out[off + i] *= shape[i]
+    return tuple(out)
+
+
+def shell(body, obj, args, kw, shape: tuple[int, ...], rank: int, halo: int = 0):
+    """The output buffers, sized from a one-cell probe through the uncompiled body, and
+    whether the body returned a bare tensor.
 
     The probe beats compiling a second variant of the body just to learn what it
-    returns. The grid sizes the swept axes and the body sizes the rest, so a body that
-    maps each cell to a vector still gets a buffer that fits.
+    returns. A halo sweep leaves the ring untouched, so the buffer starts at zero and
+    the ring reads as a Dirichlet boundary.
     """
     with torch.no_grad():
-        p = body(crop(obj, (slice(0, 1),) * rank), *args, **kw)
-    if not isinstance(p, torch.Tensor):
-        raise TypeError(f"{getattr(body, '__name__', body)} must return one tensor per tile")
-    return torch.empty((*shape[:rank], *p.shape[rank:]), dtype=p.dtype, device=p.device)
+        p = body(crop(obj, (slice(0, 1 + 2 * halo),) * rank, shape), *args, **kw)
+    out = many(p)
+    if not all(isinstance(t, torch.Tensor) for t in out):
+        name = getattr(body, "__name__", body)
+        raise TypeError(f"{name} must return a tensor per tile, or a tuple of them")
+    make = torch.zeros if halo else torch.empty
+    buf = tuple(make(whole(t, shape, rank), dtype=t.dtype, device=t.device) for t in out)
+    return buf, not isinstance(p, tuple)
 
 
-def sweep(fn, body, obj, args=(), kw=None, grad=None, tile: Tile = TILE):
+def sweep(fn, body, obj, args=(), kw=None, grad=None, tile: Tile = TILE, halo=0, out=None):
     """Run `fn`, the destination form of `body`, over every tile of `obj`'s grid."""
     kw = kw or {}
     shape = grid(obj)
     side = steps(shape, tile)
-    out = shell(body, obj, args, kw, shape, len(side))
-    for idx in blocks(shape, side):
-        _call(fn, crop(obj, idx), (out[idx], *args), kw, grad)
-    return out
+    rank = len(side)
+    if out is None:
+        out, bare = shell(body, obj, args, kw, shape, rank, halo)
+    else:
+        out, bare = many(out), not isinstance(out, tuple)
+    for idx in blocks(tuple(n - 2 * halo for n in shape[:rank]), side):
+        dest = tuple(take(o, shift(idx, halo), shape) for o in out)
+        _call(fn, crop(obj, grown(idx, halo), shape), (dest, *args), kw, grad)
+    return out[0] if bare else out
 
 
 def tiled(obj, tile: Tile = TILE):
@@ -126,21 +178,31 @@ def tiled(obj, tile: Tile = TILE):
     """
     shape = grid(obj)
     for idx in blocks(shape, steps(shape, tile)):
-        yield crop(obj, idx)
+        yield crop(obj, idx, shape)
 
 
-def tile_kernel(fn=None, *, backend: str | None = None, tile: Tile = TILE, grad=None, **opts):
-    """Decorate a body `fn(obj, *args)` that returns one tensor over the grid."""
+def tile_kernel(
+    fn=None, *, backend: str | None = None, tile: Tile = TILE, halo=0, grad=None, **opts
+):
+    """Decorate a body `fn(obj, *args)` returning a tensor over the grid, or a tuple of
+    them; the call hands back whichever shape the body returned.
+
+    A call takes `out=` to write into buffers it already holds, which skips both the
+    probe and the allocation -- what a time loop wants, stepping between two fields.
+    """
 
     def deco(body):
         name = backend or default()
 
         @wraps(body)
-        def run(obj, *args, region=None, **kw):
+        def run(obj, *args, region=None, out=None, **kw):
             fn_ = run.compiled
             try:
-                target = crop(obj, region) if region is not None else obj
-                return sweep(fn_, body, target, args, kw, grad, tile)
+                # A region indexes the grid, so it crops like a tile: a field stored at
+                # another resolution follows it, and the crop reports the extent as its
+                # own grid rather than letting the sweep run off the end of it.
+                target = crop(obj, region, grid(obj)) if region is not None else obj
+                return sweep(fn_, body, target, args, kw, grad, tile, halo, out)
             except Exception:
                 if fn_ is run.plain:
                     raise
@@ -148,7 +210,7 @@ def tile_kernel(fn=None, *, backend: str | None = None, tile: Tile = TILE, grad=
                     "%s: %s backend failed, running torch", body.__name__, name, exc_info=True
                 )
                 run.compiled = run.plain
-                return run(obj, *args, region=region, **kw)
+                return run(obj, *args, region=region, out=out, **kw)
 
         run.plain = into(body)
         run.compiled = build(run.plain, name, opts)

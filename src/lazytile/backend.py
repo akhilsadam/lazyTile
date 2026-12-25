@@ -16,12 +16,27 @@ dialects.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable
+from functools import partial
 
 import torch
 
+from lazytile import conv, dot
+
+log = logging.getLogger(__name__)
+
 COMPILERS: dict[str, Callable] = {}
+
+# How a contraction inside a tile body lowers. `extern` is stock torch.compile: cuDNN or
+# cuBLAS takes it and the fusion ends there. `unroll` rewrites it as a shifted sum, which
+# fuses but drops the reuse, so it only pays on a narrow one. `dot` sends it to inductor's
+# Triton template, which keeps the accumulator in registers and takes the epilogue.
+# `auto` unrolls below `taps` and templates the rest, falling back to `extern` on a card
+# with no template.
+CONTRACT = ("auto", "extern", "dot", "unroll")
+ALL = 1 << 30  # a tap limit no convolution reaches
 
 
 def compiler(name: str):
@@ -37,11 +52,42 @@ def _torch(fn, **opts):
     return fn
 
 
+def _fused_conv(gm, inputs, limit: int):
+    """Inductor, after `conv.rewrite` takes the narrow convolutions away from cuDNN."""
+    from torch._inductor.compile_fx import compile_fx
+
+    conv.rewrite(gm, limit)
+    return compile_fx(gm, inputs)
+
+
 @compiler("inductor")
 def _inductor(fn, **opts):
     # dynamic=False: a field sweep runs one fixed tile shape many times, so specializing
     # beats recompiling on the ragged last tile.
-    return torch.compile(fn, dynamic=opts.pop("dynamic", False), **opts)
+    dynamic = opts.pop("dynamic", False)
+    how = opts.pop("contract", "auto")
+    arch = opts.pop("arch", None)
+    taps = opts.pop("taps", conv.TAPS)
+    if how not in CONTRACT:
+        raise ValueError(f"contract={how!r}, expected one of {CONTRACT}")
+
+    limit = {"extern": 0, "dot": 0, "unroll": ALL, "auto": taps}[how]
+    if limit:
+        opts.setdefault("backend", partial(_fused_conv, limit=limit))
+    run = torch.compile(fn, dynamic=dynamic, **opts)
+
+    if how in ("dot", "auto"):
+        from torch._inductor import config as ic
+
+        try:
+            # patch rather than set: the config applies while this body compiles and
+            # runs, so a process mixing kernels keeps one contract per kernel.
+            run = ic.patch(dot.settings(arch=arch))(run)
+        except NotImplementedError:
+            if how == "dot":
+                raise
+            log.debug("no triton contraction template here, leaving contractions extern")
+    return run
 
 
 @compiler("helion")

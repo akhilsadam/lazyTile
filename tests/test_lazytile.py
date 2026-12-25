@@ -126,6 +126,52 @@ def test_crop_leaves_a_broadcast_parameter_alone():
     assert b.dx == 1e-3
 
 
+def test_a_body_returning_several_tensors():
+    """One pass, two outputs, each with a buffer of its own and its own dtype. A bare
+    tensor still comes back bare, so the common case keeps its shape."""
+    g = Grid()
+
+    @tile_kernel(tile=1 << 16)
+    def split(g):
+        return g.speed * g.rho, g.speed > 0.5
+
+    fast, hot = split(g)
+    speed = torch.sqrt(g.u * g.u + g.v * g.v + 1e-12)
+    assert close(fast, speed * g.rho)
+    assert torch.equal(hot, speed > 0.5)
+    assert hot.dtype is torch.bool
+    assert isinstance(split(g, region=slice(0, 8)), tuple)
+    assert isinstance(energy(g), torch.Tensor)
+
+
+def test_a_tile_shape_sets_the_sweep_rank():
+    """`tile=(128, 128)` sweeps squares instead of rows and `(2, 3, 4)` sweeps cubes, and
+    both reassemble into what the eager arithmetic gives: every crop lines up with the
+    slice of the output it writes. `w` sits one rank below the 3D grid, so the sweep has
+    to crop it by the trailing slice of the tile, the axis it broadcasts along.
+    """
+    from lazytile.kernel import blocks, steps
+
+    g = Grid()
+    assert steps((N, N), 1 << 16) == (128,)  # a budget cuts rows and nothing else
+    assert steps((N, N), (128, 128)) == (128, 128)
+    assert len(list(blocks((N, N), (128, 128)))) == 16
+    assert close(tile_kernel(energy.body, tile=(128, 128))(g), eager(g))
+
+    class Vol:
+        def __init__(s):
+            s.a = torch.arange(4 * 6 * 8, device=DEV, dtype=torch.float32).reshape(4, 6, 8)
+            s.w = torch.linspace(0, 1, 8, device=DEV)
+
+        @field(lazy=True)
+        def scaled(s):
+            return s.a * s.w
+
+    v = Vol()
+    assert grid(v) == (4, 6, 8)
+    assert close(v.scaled.tensor((2, 3, 4)), v.a * v.w)
+
+
 def test_the_sweep_compiles_once():
     """The crop sits outside the traced body, so 128 tiles share one graph. Without
     that, dynamo guards on each tile's slice and blows past the recompile limit."""
