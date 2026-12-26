@@ -80,8 +80,20 @@ def step(w):
     return one(w.u, w.p)
 
 
-def fused(tile, loops: int, graph: bool = True):
-    return tile_looped(buf={"u": "ub", "p": "pb"}, loops=loops, tile=tile, graph=graph)(step)
+def fused(tile, loops: int, graph: bool = True, smem: bool = True, block: int | None = None):
+    """`smem=False` forces the unrolled path, which is what `graph` and `tile` act on.
+
+    The fused path is one kernel launch a pass, so it reads neither: a test that measures
+    the capture or the tile shape has to turn it off to have anything to measure.
+    """
+    return tile_looped(
+        buf={"u": "ub", "p": "pb"},
+        loops=loops,
+        tile=tile,
+        graph=graph,
+        smem=smem,
+        block=block,
+    )(step)
 
 
 def single(tile, graph: bool = False):
@@ -125,7 +137,13 @@ def report(n: int = N, steps: int = STEPS):
         "sweep 256 +graph": (single((256, 256), graph=True), 1, 3.0),
     }
     for side, loops in ((256, 4), (256, 8), (256, 16), (256, 32), (192, 16), (512, 16)):
-        runs[f"looped {side} x{loops}"] = (fused((side, side), loops), loops, traffic(side, loops))
+        run = fused((side, side), loops, smem=False)
+        runs[f"looped {side} x{loops}"] = (run, loops, traffic(side, loops))
+    # `blk` is the block the kernel loads, so it writes `blk - 2 * loops` cells a side and
+    # that inner square is what the traffic is per.
+    for blk, loops in ((64, 4), (64, 8), (128, 8), (128, 16)):
+        run = fused((blk, blk), loops, block=blk)
+        runs[f"smem {blk} x{loops}"] = (run, loops, traffic(blk - 2 * loops, loops))
 
     print(f"{n}x{n}, {steps} steps, {PEAK:.0f} GB/s off the spec sheet\n")
     cols = f"{'ms/step':>9}{'MB/step':>9}{'GB/s':>8}{'of peak':>9}{'peak MB':>9}{'total s':>9}"
@@ -183,8 +201,8 @@ def test_a_captured_sweep_matches_an_uncaptured_one():
     if DEV != "cuda":
         return
     n, loops, steps = 192, 4, 64
-    a = march(Wave(n, loops), fused((64, 64), loops, graph=True), steps, loops)
-    b = march(Wave(n, loops), fused((64, 64), loops, graph=False), steps, loops)
+    a = march(Wave(n, loops), fused((64, 64), loops, graph=True, smem=False), steps, loops)
+    b = march(Wave(n, loops), fused((64, 64), loops, graph=False, smem=False), steps, loops)
     torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-5)
     assert a.abs().max() > 0
 

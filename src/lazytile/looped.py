@@ -33,20 +33,31 @@ sweep never writes the frame, so it keeps the value it was built with and the fu
 meets the same Dirichlet wall a single-step sweep does. A one-cell frame would leave the
 next `loops - 1` rings unwritten and frozen.
 
-What this reaches, on that card: 0.84 ms against 1.18 at `tile=(256, 256), loops=8`, so
-1.4x on 5.6x fewer bytes. The two disagree because the pass stops being bandwidth-bound.
-Inductor emits a kernel per step, so a pass launches `tiles * loops` of them and the
-per-kernel fixed cost floors the step near 0.4 ms whatever `loops` is. One kernel per
-pass, holding the tile in SMEM across every step, is what would collect the rest; that
-is a Triton or Gluon body behind this decorator, not a change to this path.
+Two paths run that loop. `smem` emits one Triton kernel for the whole pass, which holds
+the state between steps in the SM where the tile was always meant to sit; `smem.fuse`
+builds it and `trace` records the body it runs. The unrolled path hands the body to
+inductor `loops` times over, which emits a kernel per step: a kernel boundary
+invalidates L1 and shared memory, so the state lands in HBM and L2 carries the reuse.
+It also launches `tiles * loops` kernels a pass, and that fixed cost floors the step
+near 0.4 ms whatever `loops` is.
+
+On a 3072x3072 fp32 leapfrog, Quadro T2000: 1.159 ms a step for `torch.compile` writing
+into the buffer, 0.840 unrolled at its best tile, 0.379 fused. `smem=True` takes the
+fused path where the body records and falls back to the unrolled one where it does not,
+so a body the record cannot spell keeps running at the old speed.
 """
 
 from __future__ import annotations
 
+import logging
 from functools import wraps
 
 from lazytile.bind import HELD, grid, rebind, take
 from lazytile.kernel import TILE, Tile, many, tile_kernel
+from lazytile.smem import WARPS, fuse
+from lazytile.trace import Unsupported
+
+log = logging.getLogger(__name__)
 
 
 def traffic(tile: int, loops: int, halo: int = 1, rank: int = 2) -> float:
@@ -101,25 +112,34 @@ def tile_looped(
     tile: Tile = TILE,
     graph: bool = True,
     grad=None,
+    smem: bool = True,
+    block: int | None = None,
+    warps: int = WARPS,
     **opts,
 ):
     """Decorate a step body `fn(obj)` returning the next value of every field in `buf`.
 
     A call advances the state `loops` steps and swaps each `buf` pair, so a time loop
-    runs `steps // loops` calls. `graph=True` captures the sweep, which a tile small
-    enough to stay in cache needs: without it the per-tile CPU costs more than the HBM
-    traffic the loop saves.
+    runs `steps // loops` calls.
+
+    `smem=True` runs the pass as one Triton kernel holding the state in shared memory,
+    and `block=` sets the side of the block it loads, which shared memory caps and
+    `smem.side` picks by default. A body the record cannot spell falls back to the
+    unrolled path, where `tile=` sets the tile and `graph=True` captures the sweep --
+    without the capture the per-tile CPU costs more than the traffic the loop saves.
     """
     keys = tuple(buf)
     scratch = tuple(v for v in buf.values() if v not in buf)
     rank = 1 if isinstance(tile, int) else len(tile)
+    # `tile` sizes the unrolled sweep, and an int there means a budget rather than one
+    # axis, so it says nothing about how many axes the fused block spans. A tuple does.
+    span = len(tile) if isinstance(tile, tuple) else None
 
     def deco(body):
         step = unrolled(body, loops, halo, keys, scratch, rank)
         k = tile_kernel(tile=tile, halo=loops * halo, graph=graph, grad=grad, **opts)(step)
 
-        @wraps(body)
-        def run(obj, **kw):
+        def unroll(obj, **kw):
             k(obj, out=tuple(getattr(obj, buf[name]) for name in keys), **kw)
             for a, z in buf.items():
                 va, vz = getattr(obj, a), getattr(obj, z)
@@ -127,9 +147,32 @@ def tile_looped(
                 setattr(obj, z, va)
             return tuple(getattr(obj, name) for name in keys)
 
+        @wraps(body)
+        def run(obj, **kw):
+            # The record reads the state's shape, stride and dtype, so the kernel lowers
+            # on the first pass rather than at decoration. Triton compiles it on the
+            # launch after that, which is where a body that records but will not compile
+            # fails -- before the kernel writes anything, so the fallback pass is the
+            # first one the caller gets either way.
+            if not run.smem or kw:
+                return unroll(obj, **kw)
+            if run.fused is not None:
+                return run.fused(obj)
+            try:
+                run.fused = fuse(body, obj, buf, loops, halo, span, block, warps)
+                return run.fused(obj)
+            except Unsupported as e:
+                log.info("%s: %s; running the unrolled loop", body.__name__, e)
+            except Exception:
+                log.warning("%s: the fused kernel failed, unrolling", body.__name__, exc_info=True)
+            run.smem, run.fused = False, None
+            return unroll(obj, **kw)
+
         run.kernel = k
         run.body = body
         run.loops = loops
+        run.smem = smem
+        run.fused = None
         return run
 
     return deco

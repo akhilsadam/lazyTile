@@ -194,14 +194,14 @@ class Wave:
         self.u, self.p = torch.zeros(m, m), torch.zeros(m, m)
         self.ub, self.pb = torch.zeros(m, m), torch.zeros(m, m)
 
-@tile_looped(buf={"u": "ub", "p": "pb"}, loops=16, halo=1, tile=(256, 256))
+@tile_looped(buf={"u": "ub", "p": "pb"}, loops=8, halo=1)
 def step(w):
     u, p = w.u, w.p
     lap = u[:-2, 1:-1] + u[2:, 1:-1] + u[1:-1, :-2] + u[1:-1, 2:] - 4 * u[1:-1, 1:-1]
     return 2 * u[1:-1, 1:-1] - p[1:-1, 1:-1] + C2 * lap, u[1:-1, 1:-1]
 
-for _ in range(steps // 16):
-    step(w)                                          # 16 steps, one pass over the field
+for _ in range(steps // 8):
+    step(w)                                          # 8 steps, one kernel over the field
 ```
 
 The body is the same arithmetic a `@tile_kernel` stencil writes, with one change: it
@@ -213,18 +213,29 @@ and the tile needs `loops * halo` cells of context to start.
 `buf` names the HBM arrays the pass ping-pongs: `{"u": "ub"}` writes the new `u` into
 `ub` and swaps the two attributes afterwards. `{"u": "u"}` computes in place, which is
 safe where every tile reads only cells it also writes. The temporaries between steps
-never reach HBM; they live where inductor puts them.
+never reach HBM: on the fused path they sit in the SM's own shared memory, and on the
+unrolled one they land wherever inductor puts them.
 
 The ghost frame has to be `loops * halo` wide, not one cell. A pass reads that far past
 what it writes, so a one-cell frame leaves the next `loops - 1` rings unwritten and the
 boundary freezes. At the full width, a fused pass is bit-identical to the single-step
 sweep against the same frame — `tests/test_wave_fused.py` checks exactly that.
 
-`graph=True` is the default here, and it is not optional in practice: a pass is
-`tiles * loops` dispatches, each costing about 0.15 ms of CPU, so the sweep becomes
-CPU-bound long before it becomes bandwidth-bound. The capture replays all of them from
-one launch. A capture fixes the addresses it writes, so it needs the `out=` buffers
-`tile_looped` already passes; see `replay.Replay`.
+`smem=True` is the default, and it runs the pass as one Triton kernel holding the step
+state in shared memory. `smem.fuse` builds that kernel and `trace` records the body it
+runs: the record replays the body once against block proxies, turns every slice into a
+`tl.gather` along the axis it moves, and writes the result out as Triton source. A body
+the record cannot spell — one reaching for a tensor the sweep does not carry, or calling
+something with no `tl` equivalent — raises `Unsupported` and falls back to the unrolled
+path, so it keeps running at the old speed. `block=` sets the side of the loaded block
+and replaces `tile=`; `smem.side` picks the largest power of two shared memory holds.
+
+`tile=` and `graph=` act on the unrolled path alone, which is where `smem=False` sends
+the pass. There the capture is not optional: a pass is `tiles * loops` dispatches, each
+costing about 0.15 ms of CPU, so the sweep becomes CPU-bound long before it becomes
+bandwidth-bound. The capture replays all of them from one launch, and it fixes the
+addresses it writes, so it needs the `out=` buffers `tile_looped` already passes; see
+`replay.Replay`. The fused path is one launch a pass and reads neither argument.
 
 `looped.traffic(tile, loops, halo, rank)` is the bytes a step costs, in whole-field
 passes, and `looped.best` minimizes it. The ratio falls as `1/loops` until the halo
@@ -239,34 +250,43 @@ traffic over the measured time.
 
 | | ms/step | MB/step | GB/s | of peak | peak MB |
 |---|---|---|---|---|---|
-| eager | 9.813 | 113.2 | 12 | 9% | 302 |
-| `torch.compile`, writing into the buffer | 1.177 | 113.2 | 96 | 75% | 151 |
-| `tile_kernel`, `tile=(1024, 1024)` | 2.316 | 113.2 | 49 | 38% | 151 |
-| `tile_kernel`, `tile=(256, 256)` | 37.391 | 113.2 | 3 | 2% | 151 |
-| `tile_kernel`, `tile=(256, 256)`, `graph=True` | 2.972 | 113.2 | 38 | 30% | 151 |
-| `tile_looped`, 256, 4 loops | 1.168 | 38.9 | 33 | 26% | 152 |
-| **`tile_looped`, 256, 8 loops** | **0.844** | **20.1** | 24 | 19% | 153 |
-| `tile_looped`, 256, 16 loops | 0.898 | 10.7 | 12 | 9% | 154 |
-| `tile_looped`, 256, 32 loops | 0.952 | 6.0 | 6 | 5% | 159 |
-| `tile_looped`, 192, 16 loops | 1.069 | 11.1 | 10 | 8% | 314 |
-| `tile_looped`, 512, 16 loops | 1.335 | 10.0 | 8 | 6% | 314 |
+| eager | 9.503 | 113.2 | 12 | 9% | 302 |
+| `torch.compile`, writing into the buffer | 1.159 | 113.2 | 98 | 76% | 151 |
+| `tile_kernel`, `tile=(1024, 1024)` | 2.099 | 113.2 | 54 | 42% | 151 |
+| `tile_kernel`, `tile=(256, 256)` | 35.745 | 113.2 | 3 | 2% | 151 |
+| `tile_kernel`, `tile=(256, 256)`, `graph=True` | 2.587 | 113.2 | 44 | 34% | 151 |
+| `tile_looped`, unrolled, 256, 4 loops | 1.093 | 38.9 | 36 | 28% | 152 |
+| `tile_looped`, unrolled, 256, 8 loops | 0.840 | 20.1 | 24 | 19% | 153 |
+| `tile_looped`, unrolled, 256, 16 loops | 0.892 | 10.7 | 12 | 9% | 154 |
+| `tile_looped`, unrolled, 256, 32 loops | 0.942 | 6.0 | 6 | 5% | 159 |
+| `tile_looped`, unrolled, 192, 16 loops | 1.060 | 11.1 | 11 | 8% | 314 |
+| `tile_looped`, unrolled, 512, 16 loops | 1.333 | 10.0 | 8 | 6% | 314 |
+| `tile_looped`, smem, `block=64`, 4 loops | 0.578 | 43.5 | 75 | 59% | 152 |
+| `tile_looped`, smem, `block=64`, 8 loops | 0.553 | 26.2 | 47 | 37% | 153 |
+| **`tile_looped`, smem, `block=128`, 8 loops** | **0.379** | **21.8** | 57 | 45% | 153 |
+| `tile_looped`, smem, `block=128`, 16 loops | 0.436 | 13.1 | 30 | 23% | 154 |
 
 Rows three and four are the thing `graph=` and `loops` each fix. A 256-cell tile over a
 3072 grid is 144 tiles, and at 0.15 ms of CPU apiece the sweep spends 22 ms a step
-dispatching; the capture takes that to 2.97 ms, and the loop then buys the rest.
+dispatching; the capture takes that to 2.59 ms, and the loop then buys the rest.
 
-`tile_looped` beats the best plain-PyTorch spelling by **1.4x** while moving 5.6x fewer
-bytes. The two numbers disagree because the pass stops being bandwidth-bound: at 8 loops
-it runs at 24 GB/s of a 128 GB/s card, so what is left is launch cost. Inductor emits one
-kernel per step inside the tile, which puts `tiles * loops` kernels in the graph at about
-3 us of fixed cost each (measured under WSL2) — a floor near 0.4 ms a step that more
-loops cannot move. Past 8 loops the halo and that floor cancel the traffic the loop
-saves.
+The unrolled loop beats the best plain-PyTorch spelling by **1.4x** while moving 5.6x
+fewer bytes. The two numbers disagree because the pass stops being bandwidth-bound: at 8
+loops it runs at 24 GB/s of a 128 GB/s card, so what is left is launch cost. Inductor
+emits one kernel per step inside the tile, which puts `tiles * loops` kernels in the
+graph at about 3 us of fixed cost each (measured under WSL2) — a floor near 0.4 ms a step
+that more loops cannot move. Past 8 loops the halo and that floor cancel the traffic the
+loop saves.
 
-Getting the rest means one kernel per pass, holding the tile in SMEM across every step,
-which inductor will not generate: it fuses a pointwise chain by recomputation, and a
-stencil chain realizes its intermediate. That is a Triton or Gluon body behind the same
-decorator, not a change to this path.
+The fused path removes that floor: one kernel a pass is one launch per tile rather than
+`loops` of them, and the state between steps never leaves the SM. It runs **3.1x** faster
+than the best plain-PyTorch spelling and **2.2x** faster than the unrolled loop, at 45%
+of the card's spec-sheet bandwidth and 59% of the 96 GB/s it measures. `block=128` is
+what 64 KB of shared memory holds at fp32; `block=64` costs 0.553 because the halo is a
+fixed `loops` cells a side, so a smaller block spends more of itself on the ring and
+re-reads more of the field. `block=256` asks Triton for 262144 B of shared memory — the
+block's own size, which is what the gather stages through — and the launch fails, so
+`smem.side` caps the default at what the driver reports.
 
 ## Networks: shuffles, convolutions and GEMM size
 
@@ -517,9 +537,15 @@ through Helion when the hardware is there.
   contraction also needs the axis to reduce over, which `a @ b` does not say. `contract=`
   chooses how inductor blocks it inside the tile, and a hand-tiled version belongs in a
   Helion body.
-- `@tile_looped` fuses steps by unrolling the body `loops` times, so inductor emits a
-  kernel per step and the tile reaches HBM between them -- L2 carries the reuse, not
-  SMEM. The win is real but capped; see the table above.
+- `@tile_looped`'s fused path records the body as pointwise arithmetic over static
+  slices. A body indexing by a tensor, reducing inside the step, or reading a tensor the
+  sweep does not carry has no block to put the result in; it raises `Unsupported` and
+  runs unrolled, where inductor emits a kernel per step and L2 rather than SMEM carries
+  the reuse. A spatially varying coefficient is the common case: it has to follow the
+  cone with a gather per step, which the record does not yet spell.
+- A fused block is a power of two and shared memory caps it, so a pass writes
+  `block - 2 * loops * halo` cells a side and a deep loop spends most of a small block on
+  the halo. At fp32 and 64 KB that is 128 cells a side at rank 2 and 32 at rank 3.
 - A CUDA graph records addresses, so `graph=True` needs `out=`, and a replay is only
   valid while the buffers stay put. `Replay` keys on data pointers and captures a graph
   per set it sees, which is what makes a two-buffer ping-pong work.
