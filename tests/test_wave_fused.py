@@ -28,7 +28,7 @@ from lazytile.looped import best, traffic
 
 C2 = 0.25  # (c dt / dx)^2; a 2D leapfrog is stable to 0.5
 N = 3072
-STEPS = 1280
+STEPS = 12800
 PEAK = 128.0  # GB/s off the spec sheet, the denominator the table reports against
 
 

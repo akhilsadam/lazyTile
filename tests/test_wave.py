@@ -20,7 +20,7 @@ from lazytile import tile_kernel
 
 C2 = 0.25  # (c dt / dx)^2; a 2D leapfrog is stable to 0.5
 N = 3072
-STEPS = 1280
+STEPS = 12800
 
 
 class Wave:

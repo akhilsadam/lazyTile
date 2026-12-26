@@ -15,17 +15,21 @@ back to the unrolled path, which still fuses the steps and still works, just thr
 `block - 2*loops*halo` cells a side and reads `block`. It is a power of two because
 `tl.arange` is, and it is capped by shared memory, which the gather needs a block of.
 
-3072x3072 fp32 leapfrog, 1280 steps, Quadro T2000 (16 SMs, 64 KB of shared memory a
+3072x3072 fp32 leapfrog, 12800 steps, Quadro T2000 (16 SMs, 64 KB of shared memory a
 block, 96 GB/s measured):
 
-    torch.compile, writing into the buffer     1.159 ms/step
-    tile_looped, unrolled, 256 x8 loops        0.840 ms/step
-    tile_looped, smem, block=128 x8 loops      0.379 ms/step
+    torch.compile, writing into the buffer     1.154 ms/step    14.78 s
+    tile_looped, unrolled, 256 x8 loops        0.822 ms/step    10.52 s
+    tile_looped, smem, block=128 x8 loops      0.381 ms/step     4.88 s
 
 block=128 is what 64 KB holds at fp32, and the default reads that limit off the card.
-block=64 costs 0.553: the halo is a fixed `loops` cells a side, so a smaller block spends
+block=64 costs 0.454: the halo is a fixed `loops` cells a side, so a smaller block spends
 more of itself on the ring and re-reads more of the field. block=256 asks for 262144 B,
 which is the block's own size, and the launch fails for want of shared memory.
+
+The fused pass still moves 21.8 MB a step, so the card's bandwidth sets the floor rather
+than the path does: 0.039 ms a step wants 558 GB/s, and 16 loops take the traffic to
+13.1 MB and the figure to 335 GB/s.
 """
 
 from __future__ import annotations

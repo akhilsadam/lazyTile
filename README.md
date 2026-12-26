@@ -244,32 +244,32 @@ picks `loops`, never the halo.
 
 ### What fusing is worth
 
-3072x3072 fp32, 1280 leapfrog steps, one Quadro T2000: 1.0 MB L2, 16 SMs, 128 GB/s on
+3072x3072 fp32, 12800 leapfrog steps, one Quadro T2000: 1.0 MB L2, 16 SMs, 128 GB/s on
 the spec sheet and 96 GB/s measured. `MB/step` is the model's HBM traffic, `GB/s` that
-traffic over the measured time, and `total` the 1280 steps end to end — the number a
-solver run actually waits.
+traffic over the measured time, and `total` the 12800 steps end to end — the same count
+the single-step table above runs, so the two columns compare.
 
 | | ms/step | MB/step | GB/s | of peak | peak MB | total |
 |---|---|---|---|---|---|---|
-| eager | 9.503 | 113.2 | 12 | 9% | 302 | 12.16 s |
-| `torch.compile`, writing into the buffer | 1.159 | 113.2 | 98 | 76% | 151 | 1.48 s |
-| `tile_kernel`, `tile=(1024, 1024)` | 2.099 | 113.2 | 54 | 42% | 151 | 2.69 s |
-| `tile_kernel`, `tile=(256, 256)` | 35.745 | 113.2 | 3 | 2% | 151 | 45.75 s |
-| `tile_kernel`, `tile=(256, 256)`, `graph=True` | 2.587 | 113.2 | 44 | 34% | 151 | 3.31 s |
-| `tile_looped`, unrolled, 256, 4 loops | 1.093 | 38.9 | 36 | 28% | 152 | 1.40 s |
-| `tile_looped`, unrolled, 256, 8 loops | 0.840 | 20.1 | 24 | 19% | 153 | 1.07 s |
-| `tile_looped`, unrolled, 256, 16 loops | 0.892 | 10.7 | 12 | 9% | 154 | 1.14 s |
-| `tile_looped`, unrolled, 256, 32 loops | 0.942 | 6.0 | 6 | 5% | 159 | 1.21 s |
-| `tile_looped`, unrolled, 192, 16 loops | 1.060 | 11.1 | 11 | 8% | 314 | 1.36 s |
-| `tile_looped`, unrolled, 512, 16 loops | 1.333 | 10.0 | 8 | 6% | 314 | 1.71 s |
-| `tile_looped`, smem, `block=64`, 4 loops | 0.578 | 43.5 | 75 | 59% | 152 | 0.74 s |
-| `tile_looped`, smem, `block=64`, 8 loops | 0.553 | 26.2 | 47 | 37% | 153 | 0.71 s |
-| **`tile_looped`, smem, `block=128`, 8 loops** | **0.379** | **21.8** | 57 | 45% | 153 | **0.49 s** |
-| `tile_looped`, smem, `block=128`, 16 loops | 0.436 | 13.1 | 30 | 23% | 154 | 0.56 s |
+| eager | 9.534 | 113.2 | 12 | 9% | 302 | 122.04 s |
+| `torch.compile`, writing into the buffer | 1.154 | 113.2 | 98 | 77% | 151 | 14.78 s |
+| `tile_kernel`, `tile=(1024, 1024)` | 2.149 | 113.2 | 53 | 41% | 151 | 27.50 s |
+| `tile_kernel`, `tile=(256, 256)` | 37.141 | 113.2 | 3 | 2% | 151 | 475.40 s |
+| `tile_kernel`, `tile=(256, 256)`, `graph=True` | 1.478 | 113.2 | 77 | 60% | 151 | 18.92 s |
+| `tile_looped`, unrolled, 256, 4 loops | 1.163 | 38.9 | 33 | 26% | 152 | 14.89 s |
+| `tile_looped`, unrolled, 256, 8 loops | 0.822 | 20.1 | 24 | 19% | 153 | 10.52 s |
+| `tile_looped`, unrolled, 256, 16 loops | 0.888 | 10.7 | 12 | 9% | 154 | 11.37 s |
+| `tile_looped`, unrolled, 256, 32 loops | 0.951 | 6.0 | 6 | 5% | 159 | 12.17 s |
+| `tile_looped`, unrolled, 192, 16 loops | 1.072 | 11.1 | 10 | 8% | 314 | 13.73 s |
+| `tile_looped`, unrolled, 512, 16 loops | 1.333 | 10.0 | 8 | 6% | 314 | 17.07 s |
+| `tile_looped`, smem, `block=64`, 4 loops | 0.548 | 43.5 | 79 | 62% | 152 | 7.02 s |
+| `tile_looped`, smem, `block=64`, 8 loops | 0.454 | 26.2 | 58 | 45% | 153 | 5.81 s |
+| **`tile_looped`, smem, `block=128`, 8 loops** | **0.381** | **21.8** | 57 | 45% | 153 | **4.88 s** |
+| `tile_looped`, smem, `block=128`, 16 loops | 0.438 | 13.1 | 30 | 23% | 154 | 5.61 s |
 
 Rows three and four are the thing `graph=` and `loops` each fix. A 256-cell tile over a
 3072 grid is 144 tiles, and at 0.15 ms of CPU apiece the sweep spends 22 ms a step
-dispatching; the capture takes that to 2.59 ms, and the loop then buys the rest.
+dispatching; the capture takes that to 1.48 ms, and the loop then buys the rest.
 
 The unrolled loop beats the best plain-PyTorch spelling by **1.4x** while moving 5.6x
 fewer bytes. The two numbers disagree because the pass stops being bandwidth-bound: at 8
@@ -280,16 +280,20 @@ that more loops cannot move. Past 8 loops the halo and that floor cancel the tra
 loop saves.
 
 The fused path removes that floor: one kernel a pass is one launch per tile rather than
-`loops` of them, and the state between steps never leaves the SM. It runs **3.1x** faster
+`loops` of them, and the state between steps never leaves the SM. It runs **3.0x** faster
 than the best plain-PyTorch spelling and **2.2x** faster than the unrolled loop, at 45%
-of the card's spec-sheet bandwidth and 59% of the 96 GB/s it measures. The 1280 steps
-take 0.49 s end to end, against 1.07 s unrolled, 1.48 s compiled and 12.16 s eager.
-`block=128` is
-what 64 KB of shared memory holds at fp32; `block=64` costs 0.553 because the halo is a
-fixed `loops` cells a side, so a smaller block spends more of itself on the ring and
-re-reads more of the field. `block=256` asks Triton for 262144 B of shared memory — the
-block's own size, which is what the gather stages through — and the launch fails, so
-`smem.side` caps the default at what the driver reports.
+of the card's spec-sheet bandwidth and 59% of the 96 GB/s it measures. The 12800 steps
+take 4.88 s end to end, against 10.52 s unrolled, 14.78 s compiled and 122.04 s eager.
+`block=128` is what 64 KB of shared memory holds at fp32; `block=64` costs 0.454 because
+the halo is a fixed `loops` cells a side, so a smaller block spends more of itself on the
+ring and re-reads more of the field. `block=256` asks Triton for 262144 B of shared
+memory — the block's own size, which is what the gather stages through — and the launch
+fails, so `smem.side` caps the default at what the driver reports.
+
+4.88 s is what this card's bandwidth allows, not what the path costs. The pass still
+moves 21.8 MB a step, so 0.5 s over the same 12800 steps wants 0.039 ms a step and
+558 GB/s — 5.8x what a T2000 measures. Sixteen loops cut the traffic to 13.1 MB a step
+and the figure to 335 GB/s, which is still a card question rather than a kernel one.
 
 ## Networks: shuffles, convolutions and GEMM size
 

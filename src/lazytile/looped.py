@@ -41,8 +41,8 @@ invalidates L1 and shared memory, so the state lands in HBM and L2 carries the r
 It also launches `tiles * loops` kernels a pass, and that fixed cost floors the step
 near 0.4 ms whatever `loops` is.
 
-On a 3072x3072 fp32 leapfrog, Quadro T2000: 1.159 ms a step for `torch.compile` writing
-into the buffer, 0.840 unrolled at its best tile, 0.379 fused. `smem=True` takes the
+On a 3072x3072 fp32 leapfrog, Quadro T2000: 1.154 ms a step for `torch.compile` writing
+into the buffer, 0.822 unrolled at its best tile, 0.381 fused. `smem=True` takes the
 fused path where the body records and falls back to the unrolled one where it does not,
 so a body the record cannot spell keeps running at the old speed.
 """
