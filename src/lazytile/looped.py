@@ -3,7 +3,7 @@
 A `@tile_kernel` sweep crosses HBM once per step. The field does not fit in cache, so
 every step reads the state and writes it back, and the step is bandwidth-bound whatever
 the arithmetic costs: a 3072x3072 leapfrog moves 113 MB per step and a Quadro T2000
-gives 96 GB/s, which is the 1.18 ms it takes. Tiling alone cannot change that number,
+gives 98 GB/s, which is the 1.15 ms it takes. Tiling alone cannot change that number,
 because the tile still enters and leaves HBM once per step.
 
 `tile_looped` runs `loops` steps before the tile leaves the kernel. The state between

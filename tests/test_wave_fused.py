@@ -18,6 +18,7 @@ against the single-step one, on a grid small enough to keep the suite quick.
 from __future__ import annotations
 
 import sys
+from math import ceil
 
 import pytest
 import torch
@@ -29,7 +30,23 @@ from lazytile.looped import best, traffic
 C2 = 0.25  # (c dt / dx)^2; a 2D leapfrog is stable to 0.5
 N = 3072
 STEPS = 12800
-PEAK = 128.0  # GB/s off the spec sheet, the denominator the table reports against
+PEAK = 128.0  # GB/s off the spec sheet; the best row here reaches 98, so ~77% is the floor
+# 16 SMs x 32 banks x 4 B a clock x 1785 MHz boost. `tl.gather` stages the block through
+# shared memory, so a fused pass runs into this ceiling rather than into PEAK.
+L1PEAK = 3656.0  # GB/s
+
+
+def smem_traffic(n: int, blk: int, loops: int, halo: int, gathers: int, size: int = 4) -> float:
+    """Megabytes a step a fused pass moves through shared memory.
+
+    `tl.gather` stages the whole block into shared memory and reads it back indexed, so
+    shifting a block by one cell costs `2 * blk**2` cells rather than the `2 * blk` the
+    stencil's halo rows need. That factor of `blk` is why the fused rows sit at a third
+    of the L1 ceiling while nowhere near the HBM one.
+    """
+    pad = loops * halo
+    side = ceil((n - 2 * pad) / (blk - 2 * pad))
+    return side**2 * gathers * blk**2 * 2 * size / 1e6  # per pass over loops == per step
 
 
 def inset(t, k: int):
@@ -130,32 +147,42 @@ def march(w: Wave, advance, steps: int, per: int = 1):
 def report(n: int = N, steps: int = STEPS):
     cell = n * n * 4
     runs = {
-        "eager": (plain, 1, 3.0),
-        "compile write": (torch.compile(plain, dynamic=False), 1, 3.0),
-        "sweep 1024": (single((1024, 1024)), 1, 3.0),
-        "sweep 256": (single((256, 256)), 1, 3.0),
-        "sweep 256 +graph": (single((256, 256), graph=True), 1, 3.0),
+        "eager": (plain, 1, 3.0, None),
+        "compile write": (torch.compile(plain, dynamic=False), 1, 3.0, None),
+        "sweep 1024": (single((1024, 1024)), 1, 3.0, None),
+        "sweep 256": (single((256, 256)), 1, 3.0, None),
+        "sweep 256 +graph": (single((256, 256), graph=True), 1, 3.0, None),
     }
     for side, loops in ((256, 4), (256, 8), (256, 16), (256, 32), (192, 16), (512, 16)):
         run = fused((side, side), loops, smem=False)
-        runs[f"looped {side} x{loops}"] = (run, loops, traffic(side, loops))
+        runs[f"looped {side} x{loops}"] = (run, loops, traffic(side, loops), None)
     # `blk` is the block the kernel loads, so it writes `blk - 2 * loops` cells a side and
     # that inner square is what the traffic is per.
     for blk, loops in ((64, 4), (64, 8), (128, 8), (128, 16)):
         run = fused((blk, blk), loops, block=blk)
-        runs[f"smem {blk} x{loops}"] = (run, loops, traffic(blk - 2 * loops, loops))
+        runs[f"smem {blk} x{loops}"] = (run, loops, traffic(blk - 2 * loops, loops), blk)
 
-    print(f"{n}x{n}, {steps} steps, {PEAK:.0f} GB/s off the spec sheet\n")
-    cols = f"{'ms/step':>9}{'MB/step':>9}{'GB/s':>8}{'of peak':>9}{'peak MB':>9}{'total s':>9}"
+    print(f"{n}x{n}, {steps} steps, HBM {PEAK:.0f} GB/s, L1 {L1PEAK / 1000:.2f} TB/s\n")
+    cols = (
+        f"{'ms/step':>9}{'MB/step':>9}{'GB/s':>8}{'of HBM':>8}"
+        f"{'L1 MB':>8}{'L1 GB/s':>9}{'of L1':>7}{'peak MB':>9}{'total s':>9}"
+    )
     print(f"{'run':<20}{cols}")
-    for name, (advance, per, arrays) in runs.items():
+    for name, (advance, per, arrays, blk) in runs.items():
         w = Wave(n, per)
         pass_ = lambda w=w, a=advance: a(w)  # noqa: E731
         ms, mb = timed(pass_) / per, peak(pass_)
         moved = arrays * cell / 1e6
         bw = moved / ms
-        row = f"{ms:>9.3f}{moved:>9.1f}{bw:>8.0f}{bw / PEAK:>9.0%}{mb:>9.0f}"
-        print(f"{name:<20}{row}{ms * steps / 1e3:>9.2f}")
+        row = f"{ms:>9.3f}{moved:>9.1f}{bw:>8.0f}{bw / PEAK:>8.0%}"
+        # Only the fused path gathers; inductor's temporaries never cross shared memory.
+        f = getattr(advance, "fused", None)
+        if blk and f:
+            l1 = smem_traffic(n, blk, per, 1, f.gathers)
+            row += f"{l1:>8.0f}{l1 / ms:>9.0f}{l1 / ms / L1PEAK:>7.0%}"
+        else:
+            row += f"{'-':>8}{'-':>9}{'-':>7}"
+        print(f"{name:<20}{row}{mb:>9.0f}{ms * steps / 1e3:>9.2f}")
         sys.stdout.flush()
 
 

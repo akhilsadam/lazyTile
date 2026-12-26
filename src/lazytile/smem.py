@@ -15,8 +15,8 @@ back to the unrolled path, which still fuses the steps and still works, just thr
 `block - 2*loops*halo` cells a side and reads `block`. It is a power of two because
 `tl.arange` is, and it is capped by shared memory, which the gather needs a block of.
 
-3072x3072 fp32 leapfrog, 12800 steps, Quadro T2000 (16 SMs, 64 KB of shared memory a
-block, 96 GB/s measured):
+3072x3072 fp32 leapfrog, 12800 steps, Quadro T2000 (16 SMs at 1785 MHz, 64 KB of shared
+memory a block, 98 GB/s of HBM delivered against a 3.66 TB/s L1 ceiling):
 
     torch.compile, writing into the buffer     1.154 ms/step    14.78 s
     tile_looped, unrolled, 256 x8 loops        0.822 ms/step    10.52 s
@@ -27,9 +27,13 @@ block=64 costs 0.454: the halo is a fixed `loops` cells a side, so a smaller blo
 more of itself on the ring and re-reads more of the field. block=256 asks for 262144 B,
 which is the block's own size, and the launch fails for want of shared memory.
 
-The fused pass still moves 21.8 MB a step, so the card's bandwidth sets the floor rather
-than the path does: 0.039 ms a step wants 558 GB/s, and 16 loops take the traffic to
-13.1 MB and the figure to 335 GB/s.
+The gather sets the floor, never HBM. `tl.gather` stages all `block**2` cells through
+shared memory to shift them one cell, where the stencil asks for the `block` cells of an
+edge, so the pass moves 411 MB a step on chip against 21.8 MB off it. At 8 loops that is
+1079 GB/s of a 3.66 TB/s ceiling and 57 GB/s of 98; at 16 loops HBM traffic falls to
+13.1 MB and the pass still slows to 0.438, which is how the gather shows itself. Trading
+edges rather than blocks takes the on-chip figure to 4.2 MB a step and hands the limit
+back to HBM, but it wants a Gluon body holding the block in registers.
 """
 
 from __future__ import annotations

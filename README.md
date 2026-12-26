@@ -244,28 +244,30 @@ picks `loops`, never the halo.
 
 ### What fusing is worth
 
-3072x3072 fp32, 12800 leapfrog steps, one Quadro T2000: 1.0 MB L2, 16 SMs, 128 GB/s on
-the spec sheet and 96 GB/s measured. `MB/step` is the model's HBM traffic, `GB/s` that
-traffic over the measured time, and `total` the 12800 steps end to end — the same count
-the single-step table above runs, so the two columns compare.
+3072x3072 fp32, 12800 leapfrog steps, one Quadro T2000: 16 SMs at 1785 MHz, 1.0 MB L2,
+128 GB/s on the spec sheet. `MB/step` is the model's HBM traffic and `GB/s` that traffic
+over the measured time; the best row reaches 98 GB/s, so the card delivers 77% of the
+sheet figure. `L1 MB/step` is what `tl.gather` stages through shared memory, against a
+3.66 TB/s ceiling — 16 SMs x 32 banks x 4 B a clock x 1785 MHz. `total` is the 12800
+steps end to end, the same count the single-step table above runs.
 
-| | ms/step | MB/step | GB/s | of peak | peak MB | total |
-|---|---|---|---|---|---|---|
-| eager | 9.534 | 113.2 | 12 | 9% | 302 | 122.04 s |
-| `torch.compile`, writing into the buffer | 1.154 | 113.2 | 98 | 77% | 151 | 14.78 s |
-| `tile_kernel`, `tile=(1024, 1024)` | 2.149 | 113.2 | 53 | 41% | 151 | 27.50 s |
-| `tile_kernel`, `tile=(256, 256)` | 37.141 | 113.2 | 3 | 2% | 151 | 475.40 s |
-| `tile_kernel`, `tile=(256, 256)`, `graph=True` | 1.478 | 113.2 | 77 | 60% | 151 | 18.92 s |
-| `tile_looped`, unrolled, 256, 4 loops | 1.163 | 38.9 | 33 | 26% | 152 | 14.89 s |
-| `tile_looped`, unrolled, 256, 8 loops | 0.822 | 20.1 | 24 | 19% | 153 | 10.52 s |
-| `tile_looped`, unrolled, 256, 16 loops | 0.888 | 10.7 | 12 | 9% | 154 | 11.37 s |
-| `tile_looped`, unrolled, 256, 32 loops | 0.951 | 6.0 | 6 | 5% | 159 | 12.17 s |
-| `tile_looped`, unrolled, 192, 16 loops | 1.072 | 11.1 | 10 | 8% | 314 | 13.73 s |
-| `tile_looped`, unrolled, 512, 16 loops | 1.333 | 10.0 | 8 | 6% | 314 | 17.07 s |
-| `tile_looped`, smem, `block=64`, 4 loops | 0.548 | 43.5 | 79 | 62% | 152 | 7.02 s |
-| `tile_looped`, smem, `block=64`, 8 loops | 0.454 | 26.2 | 58 | 45% | 153 | 5.81 s |
-| **`tile_looped`, smem, `block=128`, 8 loops** | **0.381** | **21.8** | 57 | 45% | 153 | **4.88 s** |
-| `tile_looped`, smem, `block=128`, 16 loops | 0.438 | 13.1 | 30 | 23% | 154 | 5.61 s |
+| | ms/step | MB/step | GB/s | of HBM | L1 MB/step | L1 GB/s | of L1 | peak MB | total |
+|---|---|---|---|---|---|---|---|---|---|
+| eager | 9.534 | 113.2 | 12 | 9% | – | – | – | 302 | 122.04 s |
+| `torch.compile`, writing into the buffer | 1.154 | 113.2 | 98 | 77% | – | – | – | 151 | 14.78 s |
+| `tile_kernel`, `tile=(1024, 1024)` | 2.149 | 113.2 | 53 | 41% | – | – | – | 151 | 27.50 s |
+| `tile_kernel`, `tile=(256, 256)` | 37.141 | 113.2 | 3 | 2% | – | – | – | 151 | 475.40 s |
+| `tile_kernel`, `tile=(256, 256)`, `graph=True` | 1.478 | 113.2 | 77 | 60% | – | – | – | 151 | 18.92 s |
+| `tile_looped`, unrolled, 256, 4 loops | 1.163 | 38.9 | 33 | 26% | – | – | – | 152 | 14.89 s |
+| `tile_looped`, unrolled, 256, 8 loops | 0.822 | 20.1 | 24 | 19% | – | – | – | 153 | 10.52 s |
+| `tile_looped`, unrolled, 256, 16 loops | 0.888 | 10.7 | 12 | 9% | – | – | – | 154 | 11.37 s |
+| `tile_looped`, unrolled, 256, 32 loops | 0.951 | 6.0 | 6 | 5% | – | – | – | 159 | 12.17 s |
+| `tile_looped`, unrolled, 192, 16 loops | 1.072 | 11.1 | 10 | 8% | – | – | – | 314 | 13.73 s |
+| `tile_looped`, unrolled, 512, 16 loops | 1.333 | 10.0 | 8 | 6% | – | – | – | 314 | 17.07 s |
+| `tile_looped`, smem, `block=64`, 4 loops | 0.548 | 43.5 | 79 | 62% | 396 | 724 | 20% | 152 | 7.02 s |
+| `tile_looped`, smem, `block=64`, 8 loops | 0.454 | 26.2 | 58 | 45% | 537 | 1183 | 32% | 153 | 5.81 s |
+| **`tile_looped`, smem, `block=128`, 8 loops** | **0.381** | **21.8** | 57 | 45% | 411 | 1079 | 30% | 153 | **4.88 s** |
+| `tile_looped`, smem, `block=128`, 16 loops | 0.438 | 13.1 | 30 | 23% | 537 | 1226 | 34% | 154 | 5.61 s |
 
 Rows three and four are the thing `graph=` and `loops` each fix. A 256-cell tile over a
 3072 grid is 144 tiles, and at 0.15 ms of CPU apiece the sweep spends 22 ms a step
@@ -282,7 +284,7 @@ loop saves.
 The fused path removes that floor: one kernel a pass is one launch per tile rather than
 `loops` of them, and the state between steps never leaves the SM. It runs **3.0x** faster
 than the best plain-PyTorch spelling and **2.2x** faster than the unrolled loop, at 45%
-of the card's spec-sheet bandwidth and 59% of the 96 GB/s it measures. The 12800 steps
+of the card's spec-sheet bandwidth and 58% of the 98 GB/s it delivers. The 12800 steps
 take 4.88 s end to end, against 10.52 s unrolled, 14.78 s compiled and 122.04 s eager.
 `block=128` is what 64 KB of shared memory holds at fp32; `block=64` costs 0.454 because
 the halo is a fixed `loops` cells a side, so a smaller block spends more of itself on the
@@ -290,10 +292,40 @@ ring and re-reads more of the field. `block=256` asks Triton for 262144 B of sha
 memory — the block's own size, which is what the gather stages through — and the launch
 fails, so `smem.side` caps the default at what the driver reports.
 
-4.88 s is what this card's bandwidth allows, not what the path costs. The pass still
-moves 21.8 MB a step, so 0.5 s over the same 12800 steps wants 0.039 ms a step and
-558 GB/s — 5.8x what a T2000 measures. Sixteen loops cut the traffic to 13.1 MB a step
-and the figure to 335 GB/s, which is still a card question rather than a kernel one.
+### What binds the fused pass
+
+The `L1 GB/s` column places the fused rows at the gather rather than at DRAM. Three of the
+four sit between 1079 and 1226 GB/s while their HBM traffic spreads over 2.3x, and
+`block=128` at 16 loops settles it: that row moves 13.1 MB a step against 21.8 at 8 loops
+and still runs 15% slower. Less DRAM traffic and more time means DRAM never binds.
+`block=64` at 4 loops is the one row that it does bind, at 79 GB/s of the 98 on offer.
+
+`tl.gather` spends the whole block to shift it by one cell. It stages all `blk**2` cells
+into shared memory and reads them back indexed, where the stencil asks for the `blk` cells
+of one edge. That factor of `blk` is 128x of waste at the default block, and it holds
+every fused row near a third of the 3.66 TB/s ceiling.
+
+### An A4000 against this T2000
+
+| | SMs | clock | HBM sheet | HBM delivered | L1 at 128 B/clk |
+|---|---|---|---|---|---|
+| Quadro T2000, TU117 | 16 | 1785 MHz | 128 GB/s | 98 GB/s | 3.66 TB/s |
+| RTX A4000, GA104 | 48 | 1562 MHz | 448 GB/s | ~360 GB/s | 9.60 TB/s |
+| ratio | 3.0x | 0.88x | 3.5x | 3.7x | **2.63x** |
+
+The fused pass binds on L1, so 2.63x is the ratio that carries: 4.88 s becomes **1.86 s**,
+and 150 GB/s of the A4000's 360 leaves DRAM with room to spare. A quoted 13.4 TB/s for the
+A4000's L1 runs 1.4x above the 128 B/clk figure; take that instead and the 12800 steps land
+at **1.33 s**. Neither reaches 0.5 s, and no card does — 0.5 s asks 0.039 ms a step, which
+at 411 MB of gather traffic a step needs 10.5 TB/s, 9.8x what this path sustains and 2.9x
+this card's whole L1 ceiling.
+
+The kernel reaches it where the card cannot. Exchange the halo rows alone instead of
+gathering whole blocks and shared-memory traffic drops from 537 MB a step to 4.2 MB, which
+hands the limit back to DRAM: 13.1 MB a step at 360 GB/s is 0.036 ms a step and **0.47 s**
+over 12800 steps. That wants a Gluon body holding the block in registers and trading only
+its edges, which this path cannot spell — `tl.gather` is the one intra-block shift Triton
+exposes.
 
 ## Networks: shuffles, convolutions and GEMM size
 
